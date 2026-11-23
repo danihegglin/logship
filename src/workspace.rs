@@ -2,10 +2,17 @@
 //! settings panel, the container and SSH pickers, and the title bar on desktops
 //! that leave it to the app.
 //!
+//! Tabs are grouped by where their logs come from: local files, local
+//! containers, and one group per SSH host. Once tabs come from more than one
+//! place, each group gets a header in the tab bar that collapses it.
+//!
 //! The open tabs, recent files and settings are saved to the session file on
 //! every change, and the tabs are reopened on the next start.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use gpui::{
     AnyView, App, ClickEvent, Context, Entity, ExternalPaths, FocusHandle, KeyDownEvent,
@@ -73,6 +80,26 @@ impl Picker {
     }
 }
 
+/// Where a tab's logs come from. Tabs of one group sit next to each other in
+/// the tab bar.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Group {
+    Local,
+    Containers,
+    /// Files and containers on an SSH host.
+    Host(String),
+}
+
+impl Group {
+    fn name(&self) -> String {
+        match self {
+            Group::Local => "Local".into(),
+            Group::Containers => "Containers".into(),
+            Group::Host(host) => printable(host),
+        }
+    }
+}
+
 struct Tab {
     view: Entity<LogView>,
     /// Set when the tab shows a container's logs or a remote file; dropping it
@@ -105,6 +132,32 @@ impl Render for PathTooltip {
     }
 }
 
+/// The distinct groups among `groups`, in the order they first appear.
+fn group_order(groups: &[Option<Group>]) -> Vec<Group> {
+    let mut order: Vec<Group> = Vec::new();
+    for g in groups.iter().flatten() {
+        if !order.contains(g) {
+            order.push(g.clone());
+        }
+    }
+    order
+}
+
+/// The tab order that puts each tab next to the others of its group: indices
+/// into `groups`, groups in the order they first appear, ungrouped (empty) tabs
+/// last, and the tabs of a group in their current order.
+fn grouped_order(groups: &[Option<Group>]) -> Vec<usize> {
+    let order = group_order(groups);
+    let rank = |g: &Option<Group>| {
+        g.as_ref()
+            .and_then(|g| order.iter().position(|o| o == g))
+            .unwrap_or(usize::MAX)
+    };
+    let mut new_order: Vec<usize> = (0..groups.len()).collect();
+    new_order.sort_by_key(|&i| rank(&groups[i]));
+    new_order
+}
+
 pub struct Workspace {
     tabs: Vec<Tab>,
     active: usize,
@@ -112,6 +165,8 @@ pub struct Workspace {
     settings_focus: FocusHandle,
     font_choices: Vec<String>,
     picker: Option<(Picker, Subscription)>,
+    /// Groups whose tabs are hidden behind their header.
+    collapsed: HashSet<Group>,
     window_title: String,
     /// Set while the left button is held on the client-side title bar.
     pub(crate) titlebar_drag: bool,
@@ -134,6 +189,7 @@ impl Workspace {
             settings_focus: cx.focus_handle(),
             font_choices: Vec::new(),
             picker: None,
+            collapsed: HashSet::new(),
             window_title: String::new(),
             titlebar_drag: false,
             _settings_changed: cx.observe_global::<Settings>(|this, cx| {
@@ -159,6 +215,7 @@ impl Workspace {
         if this.tabs.is_empty() {
             this.add_tab(None, window, cx);
         }
+        this.regroup(cx);
         this.focus_active(window, cx);
         this
     }
@@ -227,6 +284,7 @@ impl Workspace {
         } else {
             self.active = self.add_tab(Some(path), window, cx);
         }
+        self.regroup(cx);
         self.focus_active(window, cx);
         self.save(cx);
         cx.notify();
@@ -344,19 +402,117 @@ impl Workspace {
         let tab = &mut self.tabs[self.active];
         tab.stream = Some(stream);
         tab.view.update(cx, |view, cx| view.open(path, cx));
+        self.regroup(cx);
         self.focus_active(window, cx);
         self.save(cx);
         cx.notify();
     }
 
-    fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active = self.add_tab(None, window, cx);
+    fn group_of(&self, tab: &Tab, cx: &App) -> Option<Group> {
+        match &tab.stream {
+            Some(stream) => Some(match stream.source.host() {
+                Some(host) => Group::Host(host.to_string()),
+                None => Group::Containers,
+            }),
+            None => self.tab_path(tab, cx).map(|_| Group::Local),
+        }
+    }
+
+    /// Moves each tab next to the others of its group, keeping the groups in
+    /// the order they first appear and empty tabs at the end, and forgets
+    /// collapsed groups that have no tabs left.
+    fn regroup(&mut self, cx: &App) {
+        let groups: Vec<Option<Group>> =
+            self.tabs.iter().map(|tab| self.group_of(tab, cx)).collect();
+        self.collapsed.retain(|g| groups.contains(&Some(g.clone())));
+        let new_order = grouped_order(&groups);
+        if new_order.iter().enumerate().all(|(pos, &i)| pos == i) {
+            return;
+        }
+        let mut old: Vec<Option<Tab>> = self.tabs.drain(..).map(Some).collect();
+        self.tabs = new_order
+            .iter()
+            .map(|&i| old[i].take().expect("each tab is moved once"))
+            .collect();
+        self.active = new_order
+            .iter()
+            .position(|&i| i == self.active)
+            .unwrap_or(0);
+    }
+
+    /// The groups in tab bar order, if headers are shown: only once tabs come
+    /// from more than one place.
+    fn shown_groups(&self, cx: &App) -> Option<Vec<Group>> {
+        let groups: Vec<Option<Group>> =
+            self.tabs.iter().map(|tab| self.group_of(tab, cx)).collect();
+        let order = group_order(&groups);
+        (order.len() > 1).then_some(order)
+    }
+
+    /// True when tab `i` is hidden in a collapsed group. The tab in front is
+    /// always shown.
+    fn is_hidden(&self, i: usize, cx: &App) -> bool {
+        i != self.active
+            && self.shown_groups(cx).is_some()
+            && self
+                .group_of(&self.tabs[i], cx)
+                .is_some_and(|g| self.collapsed.contains(&g))
+    }
+
+    /// Collapses or expands `group`. Collapsing the group of the tab in front
+    /// switches to the nearest tab outside it.
+    fn toggle_group(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
+        if self.collapsed.remove(&group) {
+            cx.notify();
+            return;
+        }
+        self.collapsed.insert(group.clone());
+        if self.group_of(&self.tabs[self.active], cx).as_ref() == Some(&group) {
+            let n = self.tabs.len();
+            let outside = (1..n)
+                .flat_map(|d| [self.active.checked_sub(d), Some(self.active + d)])
+                .flatten()
+                .filter(|&i| i < n)
+                .find(|&i| {
+                    let g = self.group_of(&self.tabs[i], cx);
+                    g.as_ref() != Some(&group)
+                        && !g.is_some_and(|g| self.collapsed.contains(&g))
+                });
+            if let Some(i) = outside {
+                self.activate(i, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Closes every tab of `group`.
+    fn close_group(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
+        let mut i = 0;
+        while i < self.tabs.len() {
+            if self.group_of(&self.tabs[i], cx).as_ref() == Some(&group) {
+                self.tabs.remove(i);
+                if i < self.active {
+                    self.active -= 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        self.collapsed.remove(&group);
+        if self.tabs.is_empty() {
+            self.add_tab(None, window, cx);
+        }
+        self.active = self.active.min(self.tabs.len() - 1);
         self.focus_active(window, cx);
+        self.save(cx);
         cx.notify();
     }
 
     fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if i < self.tabs.len() {
+            if let Some(group) = self.group_of(&self.tabs[i], cx) {
+                self.collapsed.remove(&group);
+            }
             self.active = i;
             self.focus_active(window, cx);
             self.save(cx);
@@ -364,13 +520,15 @@ impl Workspace {
         }
     }
 
+    /// Switches to the next or previous tab, skipping tabs in collapsed groups.
     fn cycle(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let n = self.tabs.len() as isize;
-        self.activate(
-            (self.active as isize + delta).rem_euclid(n) as usize,
-            window,
-            cx,
-        );
+        let next = (1..n)
+            .map(|step| (self.active as isize + delta * step).rem_euclid(n) as usize)
+            .find(|&i| !self.is_hidden(i, cx));
+        if let Some(i) = next {
+            self.activate(i, window, cx);
+        }
     }
 
     fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -385,6 +543,7 @@ impl Workspace {
             self.active -= 1;
         }
         self.active = self.active.min(self.tabs.len() - 1);
+        self.regroup(cx);
         self.focus_active(window, cx);
         self.save(cx);
         cx.notify();
@@ -433,8 +592,13 @@ impl Workspace {
         .save();
     }
 
-    fn tab_name(&self, tab: &Tab, cx: &App) -> String {
+    /// The tab's title. `in_group` leaves out the host, which the group's
+    /// header already shows.
+    fn tab_name(&self, tab: &Tab, in_group: bool, cx: &App) -> String {
         if let Some(stream) = &tab.stream {
+            if in_group && stream.source.host().is_some() {
+                return printable(&stream.source.short_label());
+            }
             return printable(&stream.source.label());
         }
         match self.tab_path(tab, cx) {
@@ -448,13 +612,95 @@ impl Workspace {
         }
     }
 
-    fn render_tab_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let hover = t.surface_hover;
-        let tabs: Vec<_> = self
+    /// A group's header: its name, and how many tabs it hides when collapsed.
+    /// Clicking it collapses or expands the group; middle-clicking closes it.
+    fn render_group_header(
+        &self,
+        group: Group,
+        first: usize,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = *t;
+        let count = self
             .tabs
             .iter()
-            .enumerate()
-            .map(|(i, tab)| {
+            .filter(|tab| self.group_of(tab, cx).as_ref() == Some(&group))
+            .count();
+        let collapsed = self.collapsed.contains(&group);
+        let tip = SharedString::from(format!(
+            "{} · {count} {} · click to collapse or expand, middle-click to close",
+            group.name(),
+            if count == 1 { "tab" } else { "tabs" },
+        ));
+        let name = group.name();
+        let toggle = group.clone();
+        div()
+            .id(("group", first))
+            .flex()
+            .flex_none()
+            .max_w(px(160.))
+            .h(px(20.))
+            .mb(px(3.))
+            .ml_1()
+            .px_2()
+            .gap_1()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(t.border)
+            .bg(t.bg)
+            .text_xs()
+            .text_color(if collapsed { t.text_muted } else { t.text })
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.surface_hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    this.toggle_group(toggle.clone(), window, cx)
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    this.close_group(group.clone(), window, cx)
+                }),
+            )
+            .tooltip(move |_, cx| {
+                let text = tip.clone();
+                cx.new(|_| PathTooltip { text, theme: t }).into()
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(t.text_muted)
+                    .child(if collapsed { "▸" } else { "▾" }),
+            )
+            .child(div().truncate().child(name))
+            .when(collapsed, |d| {
+                d.child(div().flex_none().text_color(t.text_muted).child(count.to_string()))
+            })
+            .into_any_element()
+    }
+
+    fn render_tab_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let hover = t.surface_hover;
+        let grouped = self.shown_groups(cx).is_some();
+        let mut items: Vec<gpui::AnyElement> = Vec::new();
+        let mut current_group: Option<Group> = None;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let group = self.group_of(tab, cx);
+            if grouped && group != current_group {
+                if let Some(g) = &group {
+                    items.push(self.render_group_header(g.clone(), i, t, cx));
+                }
+                current_group = group.clone();
+            }
+            if self.is_hidden(i, cx) {
+                continue;
+            }
+            let in_group = grouped && group.is_some();
+            items.push({
                 let active = i == self.active;
                 let full_path = match &tab.stream {
                     Some(stream) => {
@@ -511,7 +757,7 @@ impl Workspace {
                             .flex_1()
                             .truncate()
                             .text_xs()
-                            .child(self.tab_name(tab, cx)),
+                            .child(self.tab_name(tab, in_group, cx)),
                     )
                     .child(
                         div()
@@ -531,8 +777,9 @@ impl Workspace {
                                 this.close_tab(i, window, cx)
                             })),
                     )
-            })
-            .collect();
+                    .into_any_element()
+            });
+        }
 
         div()
             .h(px(TABBAR_H))
@@ -545,7 +792,7 @@ impl Workspace {
             .border_b_1()
             .border_color(t.border)
             .overflow_hidden()
-            .children(tabs)
+            .children(items)
             .child(
                 div()
                     .id("new-tab")
@@ -560,8 +807,15 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .child("+")
+                    .tooltip({
+                        let t = *t;
+                        move |_, cx| {
+                            let text = "Open a log file in a new tab".into();
+                            cx.new(|_| PathTooltip { text, theme: t }).into()
+                        }
+                    })
                     .on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.new_tab(window, cx)),
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.prompt_open(window, cx)),
                     ),
             )
     }
@@ -733,7 +987,7 @@ impl Render for Workspace {
         let t = settings.theme();
 
         let title = match self.tab_path(&self.tabs[self.active], cx) {
-            Some(_) => format!("{} — logship", self.tab_name(&self.tabs[self.active], cx)),
+            Some(_) => format!("{} — logship", self.tab_name(&self.tabs[self.active], false, cx)),
             None => "logship".into(),
         };
         if title != self.window_title {
@@ -800,7 +1054,7 @@ impl Render for Workspace {
                 .on_action(cx.listener(|this, _: &OpenRemote, window, cx| {
                     this.toggle_picker(PickerKind::Remote, window, cx)
                 }))
-                .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
+                .on_action(cx.listener(|this, _: &NewTab, window, cx| this.prompt_open(window, cx)))
                 .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                     this.close_tab(this.active, window, cx)
                 }))
@@ -832,5 +1086,34 @@ impl Render for Workspace {
                 })
                 .children(picker);
         decorations::frame(window, &t, root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_move_next_to_their_group() {
+        let host = |h: &str| Some(Group::Host(h.into()));
+        let groups = [
+            Some(Group::Local),
+            host("web1"),
+            None,
+            Some(Group::Containers),
+            Some(Group::Local),
+            host("web1"),
+        ];
+        assert_eq!(grouped_order(&groups), [0, 4, 1, 5, 3, 2]);
+        assert_eq!(
+            group_order(&groups),
+            [Group::Local, Group::Host("web1".into()), Group::Containers]
+        );
+    }
+
+    #[test]
+    fn grouped_tabs_keep_their_order() {
+        let groups = [Some(Group::Local), Some(Group::Local), Some(Group::Containers)];
+        assert_eq!(grouped_order(&groups), [0, 1, 2]);
     }
 }
