@@ -74,7 +74,7 @@ fn main() {
             Menu {
                 name: "File".into(),
                 items: vec![
-                    MenuItem::action("New Tab", NewTab),
+                    MenuItem::action("New Tab…", NewTab),
                     MenuItem::action("Open…", Open),
                     MenuItem::action("Open Container Logs…", OpenContainer),
                     MenuItem::action("Open on SSH Host…", OpenRemote),

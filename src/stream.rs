@@ -41,6 +41,17 @@ impl Source {
         }
     }
 
+    /// Tab title without the host, for a tab shown in its host's group, e.g.
+    /// "syslog" or "docker: web".
+    pub fn short_label(&self) -> String {
+        match self {
+            Source::Container(c) => format!("{}: {}", c.engine.name(), c.name),
+            Source::RemoteFile { path, .. } => {
+                path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path).to_string()
+            }
+        }
+    }
+
     /// Shown when the pointer rests on the tab.
     pub fn description(&self) -> String {
         match self {
@@ -277,6 +288,16 @@ fn create_private(path: &Path) -> std::io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_label_leaves_out_the_host() {
+        let file = Source::RemoteFile {
+            host: "web1".into(),
+            path: "/var/log/nginx/access.log".into(),
+        };
+        assert_eq!(file.label(), "web1: access.log");
+        assert_eq!(file.short_label(), "access.log");
+    }
 
     #[test]
     fn stream_files_are_private_and_unique() {

@@ -63,7 +63,7 @@ Check these numbers against your own logs with `cargo run --release --example be
 - **Exact copy.** Select text with the mouse, character by character, by word (double-click) or by line (triple-click), across as many lines as you like; dragging past the edge scrolls. Copying gives the text exactly as it is in the file, tabs included and long lines not cut short, minus the color codes and invisible control characters, so a pasted log line can't run anything hidden in it. With a filter on, only the lines you see are copied. A single copy takes at most 64 MB. On Linux the selection is also pasteable with the middle button.
 - **Container logs.** Click **Containers…** (or ⇧⌘O / Ctrl+Shift+O) to pick a running or stopped Docker or Podman container and open its logs in a tab instead of a file. Logs of running containers keep streaming in, so search, filters and Follow work as with a live file. logship runs the `docker` or `podman` command line tool, which needs to be installed.
 - **Logs on other machines over SSH.** Click **SSH…** (or ⇧⌘S / Ctrl+Shift+S), type a host (`web1`, `me@web1`, `ssh://me@web1:2222`) or pick one from `~/.ssh/config`, then browse its files starting at `/var/log` or switch to **Containers** to see the Docker and Podman containers running there. A remote file is copied in and then followed with `tail -F`, so it keeps updating, survives log rotation, and gets search, filters and Follow like a local file; container logs stream the same way. logship runs your own `ssh` client, so aliases, users, ports, jump hosts and keys from `~/.ssh/config` and the SSH agent all work. It can't type a password, so the host needs to accept a key from the agent (or an unencrypted key) and be in `known_hosts` already: if it isn't, connect once with `ssh` in a terminal. Nothing needs to be installed on the server besides `tail` and, for containers, `docker` or `podman`. Closing the tab ends the connection.
-- **Tabs.** Open several logs side by side. Open tabs and recently opened files are remembered and come back on the next start.
+- **Tabs.** Open several logs side by side. **+** or ⌘T asks for a file and opens it in a new tab. Tabs are grouped by where their logs come from: local files, local containers, and one group per SSH host. Once tabs come from more than one place, each group gets a header in the tab bar; click it to collapse the group, middle-click it to close all its tabs. Open tabs and recently opened files are remembered and come back on the next start.
 - **Settings** (⚙ or ⌘,). Pick the font and size and a dark or light theme. [Nordwand Mono](https://github.com/tywr/Nordwand-Mono) is built in and the default; installed monospace fonts like JetBrains Mono or Fira Code are offered too.
 
 ## 🧭 Set sail
@@ -127,7 +127,7 @@ On Linux and Windows, use Ctrl where the table says ⌘.
 | ⌘O | Open files (each in its own tab) |
 | ⇧⌘O | Open a container's logs |
 | ⇧⌘S | Open a file or container on an SSH host (Tab switches files / containers) |
-| ⌘T / ⌘W | New tab / close tab |
+| ⌘T / ⌘W | Open a file in a new tab / close tab |
 | ⌃Tab / ⌃⇧Tab, ⇧⌘] / ⇧⌘[ | Next / previous tab |
 | ⌘, | Settings |
 | ⌘F or `/` | Search |
